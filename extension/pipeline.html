@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Acquisition Pipeline — CoStar Contact Finder</title>
+  <link rel="stylesheet" href="pipeline.css" />
+</head>
+<body>
+  <header>
+    <h1>Acquisition pipeline</h1>
+    <p class="sub">Buildings you've looked up, ranked by propensity to sell (highest first).</p>
+  </header>
+
+  <div id="status"></div>
+
+  <table id="pipeline-table" class="hidden">
+    <thead>
+      <tr>
+        <th>Score</th>
+        <th>Address</th>
+        <th>Owner</th>
+        <th>Type</th>
+        <th>Absentee</th>
+        <th>Phone</th>
+        <th>Email</th>
+        <th>LinkedIn</th>
+        <th>Updated</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody id="pipeline-body"></tbody>
+  </table>
+
+  <p id="empty" class="hidden">No buildings scored yet — run a lookup from the extension popup.</p>
+
+  <script src="pipeline.js"></script>
+</body>
+</html>

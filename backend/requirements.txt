@@ -4,3 +4,4 @@ sqlalchemy
 pydantic
 requests
 beautifulsoup4
+anthropic

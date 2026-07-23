@@ -118,3 +118,93 @@ button:disabled {
   color: #c084fc;
   border: 1px solid #4a2a7a;
 }
+
+/* Propensity signals input section */
+details#signals-details {
+  margin-bottom: 8px;
+}
+
+details#signals-details > summary {
+  font-size: 11px;
+  color: #9aa0b5;
+  cursor: pointer;
+  padding: 4px 0;
+}
+
+.signals-body {
+  padding-top: 4px;
+}
+
+label.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #e0e0e0;
+}
+
+label.checkbox input {
+  width: auto;
+  margin: 0;
+}
+
+/* Propensity score badge + factor breakdown */
+.score-badge {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+}
+
+.score-num {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.score-label {
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.score-low        { background: #24303f; color: #93b4d6; }
+.score-medium     { background: #3a3320; color: #f5c451; }
+.score-high       { background: #3a2a18; color: #f6a64b; }
+.score-very-high  { background: #3a1a1a; color: #f87171; }
+
+.factor-details > summary {
+  font-size: 11px;
+  color: #9aa0b5;
+  cursor: pointer;
+}
+
+.factor-table {
+  margin-top: 4px;
+  font-size: 11px;
+}
+
+.factor-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 1px 0;
+}
+
+.factor-label { color: #9aa0b5; flex: 1; }
+.factor-val   { color: #c8ccda; }
+.factor-pts   { color: #6b7290; min-width: 44px; text-align: right; }
+
+.pipeline-link {
+  margin-top: 12px;
+  font-size: 11px;
+  text-align: center;
+}
+
+.pipeline-link a {
+  color: #c084fc;
+  text-decoration: none;
+}

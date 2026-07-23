@@ -190,6 +190,14 @@ def fetch_single_parcel(db, address: str, city: str, state: str, zip_code: str) 
     except (TypeError, ValueError):
         sqft = None
 
+    # Field name isn't confirmed against a live Regrid response (varies by
+    # county/state, same caveat the owner-name field already lives with) —
+    # try the commonly-seen keys and fall back to None rather than guess.
+    last_sale_date = (
+        fields.get("saledate") or fields.get("lastsaledate") or fields.get("lastsaledate2")
+    )
+    last_sale_date = str(last_sale_date).strip()[:10] if last_sale_date else None
+
     try:
         validated = _RegridParcel(
             address=addr,
@@ -220,4 +228,5 @@ def fetch_single_parcel(db, address: str, city: str, state: str, zip_code: str) 
         "owner_mailing_address": validated.owner_mailing_address,
         "is_absentee": is_absentee,
         "building_sqft": validated.building_sqft,
+        "last_sale_date": last_sale_date,
     }

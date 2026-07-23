@@ -12,17 +12,21 @@ and contact info can be resolved:
   3. Once an owner is known, classify it and — if it's an LLC/LP/corporate —
      run the registry/OpenCorporates/OpenSOSData waterfall (enrich.enrich_owner)
      to resolve it to a real person.
-  4. Build a ready-to-copy ZoomInfo prompt for whatever's still missing,
-     adapted from the source project's PropertyDetail.tsx template (minus
-     the "property #{id}" framing — nothing persists here to reference).
+  4. Score the building's propensity to sell (propensity.score_propensity)
+     from the auto-fetched signals (tenure, absentee, owner type) plus any
+     manual CoStar/distress signals in the request body.
+  5. Persist the result to the acquisition pipeline (database.AcquisitionTarget),
+     keyed by normalized address so a re-lookup updates rather than duplicates.
+  6. Build a ready-to-copy ZoomInfo prompt for whatever's still missing.
 
-No property/contact table at all — this tool has no pipeline to persist
-across requests, only the Regrid/ATTOM spend guard in database.py needs
-to survive a restart. See database.py's and enrich.py's module docstrings
-for the full reasoning.
+Also exposes GET /pipeline (the scored-building leaderboard, highest first)
+and DELETE /pipeline/{id}. The pipeline table is a deliberate, scoped
+departure from this tool's original stateless design — see database.py's
+module docstring.
 """
+import json
 import logging
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,8 +35,15 @@ from sqlalchemy.orm import Session
 
 import attom_client
 import regrid_client
-from database import SessionLocal, init_db
+from database import (
+    AcquisitionTarget,
+    SessionLocal,
+    init_db,
+    normalize_address_key,
+    upsert_acquisition_target,
+)
 from enrich import enrich_owner
+from propensity import PropensitySignals, score_propensity
 from utils import classify_owner_type
 from vendor_usage import usage_summary
 
@@ -70,6 +81,23 @@ class LookupRequest(BaseModel):
     known_owner_name: Optional[str] = None
     known_owner_type: Optional[str] = None
 
+    # Manual propensity signals — typed in from what's visible in CoStar
+    # (the extension never reads CoStar's page, so these can't be automated).
+    vacancy_pct: Optional[float] = None
+    days_on_market: Optional[int] = None
+    asking_vs_market_pct: Optional[float] = None
+    prior_relist_count: Optional[int] = None
+    tax_delinquent: Optional[bool] = None
+    code_violations: Optional[bool] = None
+    distress_notes: Optional[str] = None
+
+
+class PropensityBreakdownItemOut(BaseModel):
+    label: str
+    value: Optional[str] = None
+    weight: int
+    contribution: int
+
 
 class LookupResponse(BaseModel):
     address: str
@@ -80,6 +108,8 @@ class LookupResponse(BaseModel):
     owner_type: Optional[str] = None
     owner_source: Optional[str] = None  # "costar" | "regrid" | "attom" | None
     building_sqft: Optional[float] = None
+    is_absentee: Optional[bool] = None
+    last_sale_date: Optional[str] = None
     registered_agent: Optional[str] = None
     managing_member: Optional[str] = None
     phone: Optional[str] = None
@@ -90,7 +120,28 @@ class LookupResponse(BaseModel):
     linkedin_url: Optional[str] = None
     registry_lookup_status: Optional[str] = None
     contact_source: Optional[str] = None
+    propensity_score: int
+    propensity_label: str
+    propensity_breakdown: List[PropensityBreakdownItemOut]
     zoominfo_prompt: str
+
+
+class PipelineTarget(BaseModel):
+    id: int
+    address: str
+    city: Optional[str] = None
+    state: Optional[str] = None
+    zip_code: Optional[str] = None
+    owner_name: Optional[str] = None
+    owner_type: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    is_absentee: Optional[bool] = None
+    propensity_score: Optional[int] = None
+    propensity_label: Optional[str] = None
+    propensity_breakdown: List[PropensityBreakdownItemOut] = []
+    updated_at: Optional[str] = None
 
 
 def _build_zoominfo_prompt(
@@ -116,12 +167,22 @@ def vendor_usage_endpoint(db: Session = Depends(get_db)):
     return usage_summary(db)
 
 
+def _breakdown_to_dicts(breakdown) -> list:
+    return [
+        {"label": item.label, "value": item.value, "weight": item.weight,
+         "contribution": item.contribution}
+        for item in breakdown
+    ]
+
+
 @app.post("/lookup", response_model=LookupResponse)
 def lookup(req: LookupRequest, db: Session = Depends(get_db)):
     owner_name = (req.known_owner_name or "").strip() or None
     owner_type = (req.known_owner_type or "").strip().lower() or None
     owner_source: Optional[str] = "costar" if owner_name else None
     building_sqft: Optional[float] = None
+    is_absentee: Optional[bool] = None
+    last_sale_date: Optional[str] = None
 
     if not owner_name:
         try:
@@ -130,6 +191,8 @@ def lookup(req: LookupRequest, db: Session = Depends(get_db)):
             raise HTTPException(502, f"Regrid request failed: {str(exc)[:300]}")
         if parcel:
             building_sqft = parcel.get("building_sqft")
+            is_absentee = parcel.get("is_absentee")
+            last_sale_date = parcel.get("last_sale_date")
             if parcel.get("owner_name"):
                 owner_name = parcel["owner_name"]
                 owner_type = parcel.get("owner_type")
@@ -150,13 +213,58 @@ def lookup(req: LookupRequest, db: Session = Depends(get_db)):
 
     contact = enrich_owner(owner_name, owner_type or "", req.city, req.state) if owner_name else None
 
+    # Score propensity to sell from the auto-fetched + manually-entered signals.
+    signals = PropensitySignals(
+        last_sale_date=last_sale_date,
+        entity_formed_date=contact.entity_formed_date if contact else None,
+        is_absentee=is_absentee,
+        owner_type=owner_type,
+        vacancy_pct=req.vacancy_pct,
+        days_on_market=req.days_on_market,
+        asking_vs_market_pct=req.asking_vs_market_pct,
+        prior_relist_count=req.prior_relist_count,
+        tax_delinquent=req.tax_delinquent,
+        code_violations=req.code_violations,
+        distress_notes=req.distress_notes,
+    )
+    propensity = score_propensity(signals)
+    breakdown_dicts = _breakdown_to_dicts(propensity.breakdown)
+
     known_contact = (contact.managing_member or contact.registered_agent) if contact else None
     zoominfo_prompt = _build_zoominfo_prompt(req.address, req.city, req.state, owner_name, owner_type, known_contact)
+
+    registry_lookup_status = (
+        contact.registry_lookup_status if contact
+        else ("not_applicable" if owner_name else "no_owner_found")
+    )
+
+    # Persist / update this building in the acquisition pipeline (see
+    # database.py's docstring for why this tool now keeps a small table).
+    upsert_acquisition_target(
+        db,
+        normalize_address_key(req.address, req.city, req.state, req.zip_code),
+        address=req.address, city=req.city, state=req.state, zip_code=req.zip_code,
+        owner_name=owner_name, owner_type=owner_type, owner_source=owner_source,
+        building_sqft=building_sqft, is_absentee=is_absentee, last_sale_date=last_sale_date,
+        registered_agent=contact.registered_agent if contact else None,
+        managing_member=contact.managing_member if contact else None,
+        phone=contact.phone if contact else None,
+        email=contact.email if contact else None,
+        linkedin_url=contact.linkedin_url if contact else None,
+        contact_source=contact.contact_source if contact else None,
+        registry_lookup_status=registry_lookup_status,
+        propensity_score=propensity.score, propensity_label=propensity.label,
+        propensity_breakdown=breakdown_dicts,
+        vacancy_pct=req.vacancy_pct, days_on_market=req.days_on_market,
+        asking_vs_market_pct=req.asking_vs_market_pct, prior_relist_count=req.prior_relist_count,
+        tax_delinquent=req.tax_delinquent, code_violations=req.code_violations,
+        distress_notes=req.distress_notes,
+    )
 
     return LookupResponse(
         address=req.address, city=req.city, state=req.state, zip_code=req.zip_code,
         owner_name=owner_name, owner_type=owner_type, owner_source=owner_source,
-        building_sqft=building_sqft,
+        building_sqft=building_sqft, is_absentee=is_absentee, last_sale_date=last_sale_date,
         registered_agent=contact.registered_agent if contact else None,
         managing_member=contact.managing_member if contact else None,
         phone=contact.phone if contact else None,
@@ -165,10 +273,48 @@ def lookup(req: LookupRequest, db: Session = Depends(get_db)):
         email_missing_reason=contact.email_missing_reason if contact else None,
         contact_form_url=contact.contact_form_url if contact else None,
         linkedin_url=contact.linkedin_url if contact else None,
-        registry_lookup_status=(
-            contact.registry_lookup_status if contact
-            else ("not_applicable" if owner_name else "no_owner_found")
-        ),
+        registry_lookup_status=registry_lookup_status,
         contact_source=contact.contact_source if contact else None,
+        propensity_score=propensity.score,
+        propensity_label=propensity.label,
+        propensity_breakdown=breakdown_dicts,
         zoominfo_prompt=zoominfo_prompt,
     )
+
+
+def _target_to_pipeline(row: AcquisitionTarget) -> PipelineTarget:
+    try:
+        breakdown = json.loads(row.propensity_breakdown) if row.propensity_breakdown else []
+    except (ValueError, TypeError):
+        breakdown = []
+    return PipelineTarget(
+        id=row.id, address=row.address, city=row.city, state=row.state, zip_code=row.zip_code,
+        owner_name=row.owner_name, owner_type=row.owner_type,
+        phone=row.phone, email=row.email, linkedin_url=row.linkedin_url,
+        is_absentee=row.is_absentee,
+        propensity_score=row.propensity_score, propensity_label=row.propensity_label,
+        propensity_breakdown=breakdown,
+        updated_at=row.updated_at.isoformat() if row.updated_at else None,
+    )
+
+
+@app.get("/pipeline", response_model=List[PipelineTarget])
+def pipeline(db: Session = Depends(get_db)):
+    """All scored buildings, highest propensity first — the leaderboard."""
+    rows = (
+        db.query(AcquisitionTarget)
+        .order_by(AcquisitionTarget.propensity_score.desc().nullslast(),
+                  AcquisitionTarget.updated_at.desc())
+        .all()
+    )
+    return [_target_to_pipeline(r) for r in rows]
+
+
+@app.delete("/pipeline/{target_id}")
+def delete_pipeline_target(target_id: int, db: Session = Depends(get_db)):
+    row = db.query(AcquisitionTarget).filter_by(id=target_id).one_or_none()
+    if row is None:
+        raise HTTPException(404, "target not found")
+    db.delete(row)
+    db.commit()
+    return {"deleted": target_id}

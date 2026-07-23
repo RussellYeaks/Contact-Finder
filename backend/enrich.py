@@ -8,6 +8,9 @@ Waterfall per lookup (each stage runs only if the previous left gaps):
   3.  Manta           (free business directory; fills phone gaps)
   4.  Google Places   (phone fallback; requires GOOGLE_PLACES_API_KEY — off by default)
   5.  BBB             (last-resort phone fallback)
+  6.  Claude web search (PAID, opt-in via CLAUDE_ENRICHMENT_ENABLED — resolves a
+                        missing phone/email/LinkedIn via the Claude API's built-in
+                        web_search tool when every cheaper stage came up empty)
 
 Each stage returns a LookupResult. _merge_result() combines them without
 overwriting data already found.
@@ -31,6 +34,7 @@ Normalization:
 Retry: up to 5 attempts, exponential back-off 2/4/8/16/32 s on 429/503.
 """
 
+import json
 import os
 import re
 import time
@@ -87,6 +91,21 @@ OPENSOSDATA_ENDPOINT = "https://api.opensosdata.com/v1/lookup"
 OPENSOSDATA_TIMEOUT = 150  # live server-side scrape is slow
 OPENSOSDATA_MAX_CALLS = int(os.environ.get("OPENSOS_MAX_CALLS", "0") or "0")
 
+# Claude web-search enrichment — PAID last-resort contact resolver. OFF by
+# default: each call is a metered Claude API request (short prompt + web
+# search context + short answer) plus a per-search fee, on the order of a few
+# cents per lookup. Enable per-run with CLAUDE_ENRICHMENT_ENABLED=1.
+# CLAUDE_ENRICHMENT_MAX_CALLS caps billable calls per process (0 = uncapped,
+# rely on the enable flag alone). Sonnet 5 is the default — this is a bounded
+# "find a phone number" lookup, not a hard reasoning task, so it doesn't need
+# Opus; override with CLAUDE_ENRICHMENT_MODEL if desired.
+ANTHROPIC_API_KEY: str = os.environ.get("ANTHROPIC_API_KEY", "")
+CLAUDE_ENRICHMENT_ENABLED: bool = os.environ.get(
+    "CLAUDE_ENRICHMENT_ENABLED", ""
+).strip().lower() in ("1", "true", "yes", "on")
+CLAUDE_ENRICHMENT_MODEL = os.environ.get("CLAUDE_ENRICHMENT_MODEL", "claude-sonnet-5")
+CLAUDE_ENRICHMENT_MAX_CALLS = int(os.environ.get("CLAUDE_ENRICHMENT_MAX_CALLS", "0") or "0")
+
 # ---------------------------------------------------------------------------
 # Module-level rotation indices
 # ---------------------------------------------------------------------------
@@ -104,6 +123,11 @@ _opensos_calls_made: int = 0
 # call) — the only spend backstop, since the API has no self-reported quota.
 _google_places_calls_made: int = 0
 _google_places_cap_hit: bool = False
+
+# Claude web-search budget governor (paid per Claude API request) — the only
+# spend backstop for this stage, same shape as Google Places above.
+_claude_calls_made: int = 0
+_claude_cap_hit: bool = False
 
 _PHONE_RE = re.compile(r"\(?\d{3}\)?[\s.\-]\d{3}[\s.\-]\d{4}")
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
@@ -125,6 +149,8 @@ class LookupResult:
     linkedin_url: Optional[str] = None
     registry_lookup_status: str = "not_found"   # found | not_found | failed | not_applicable | state_not_supported
     contact_source: Optional[str] = None
+    entity_formed_date: Optional[str] = None    # OpenCorporates incorporation_date — tenure fallback
+                                                 # when no sale date is available (propensity.py)
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +168,7 @@ class EnrichRecord(BaseModel):
     linkedin_url: Optional[str] = None
     registry_lookup_status: str
     contact_source: Optional[str] = None
+    entity_formed_date: Optional[str] = None
 
     @field_validator("phone")
     @classmethod
@@ -398,6 +425,7 @@ def _merge_result(base: LookupResult, supplement: LookupResult) -> LookupResult:
         linkedin_url=base.linkedin_url or supplement.linkedin_url,
         registry_lookup_status="found" if has_person else base.registry_lookup_status,
         contact_source=base.contact_source,
+        entity_formed_date=base.entity_formed_date or supplement.entity_formed_date,
     )
 
 
@@ -779,6 +807,9 @@ def _lookup_opencorporates(owner_name: str, state: str) -> LookupResult:
                     best_priority = i
                     break
         result.managing_member = best_name
+        result.entity_formed_date = (
+            detail.get("incorporation_date") or company.get("incorporation_date")
+        )
 
         result.phone_missing_reason = "not published"
         result.email_missing_reason = "not published"
@@ -1262,6 +1293,108 @@ def _lookup_bbb(owner_name: str, city: str, state: str) -> LookupResult:
 
 
 # ---------------------------------------------------------------------------
+# Stage 6 — Claude web search (PAID last-resort contact resolver; opt-in)
+# ---------------------------------------------------------------------------
+
+# Trailing single-line JSON object we ask the model to emit, e.g.
+#   {"phone": "919-555-1234", "email": null, "linkedin_url": "https://...", "confidence": "medium"}
+_CLAUDE_JSON_RE = re.compile(r"\{[^{}]*\}\s*$")
+
+
+def _lookup_claude_web_search(owner_name: str, city: str, state: str) -> LookupResult:
+    """Resolve a missing phone/email/LinkedIn via one Claude API call with the
+    built-in web_search server tool.
+
+    Web search is server-executed — Claude issues the searches and reads the
+    results inside a single messages.create() call, so there is no client-side
+    tool_use loop to run here. We ask the model to end its reply with a single
+    JSON object and parse that defensively; any parse failure or missing value
+    falls back to not_found rather than surfacing a guess as fact (same
+    principle as every other stage in this file).
+    """
+    global _claude_calls_made, _claude_cap_hit
+
+    result = LookupResult(contact_source="claude_web_search")
+
+    if not (CLAUDE_ENRICHMENT_ENABLED and ANTHROPIC_API_KEY):
+        result.registry_lookup_status = "state_not_supported"  # disabled = skip
+        return result
+
+    if CLAUDE_ENRICHMENT_MAX_CALLS and _claude_calls_made >= CLAUDE_ENRICHMENT_MAX_CALLS:
+        if not _claude_cap_hit:
+            _claude_cap_hit = True
+            logger.warning(
+                "Claude enrichment per-run cap (%d calls) reached — skipping remaining",
+                CLAUDE_ENRICHMENT_MAX_CALLS,
+            )
+        result.registry_lookup_status = "state_not_supported"
+        return result
+
+    try:
+        import anthropic
+    except ImportError:
+        logger.warning("anthropic SDK not installed — skipping Claude enrichment stage")
+        result.registry_lookup_status = "failed"
+        return result
+
+    location = f"{city}, {state}".strip(", ") if (city or state) else "the United States"
+    prompt = (
+        f"Find current business contact info for the owner/operator of the company "
+        f'"{owner_name}" located in or near {location}. I need a phone number, email '
+        f"address, and LinkedIn profile URL for the company or its principal (managing "
+        f"member, registered agent, or owner). Use web search. Only report details you "
+        f"can actually find on a credible page — do not guess or fabricate.\n\n"
+        f"End your reply with a single JSON object on its own line, and nothing after it, "
+        f'in exactly this shape: {{"phone": <string or null>, "email": <string or null>, '
+        f'"linkedin_url": <string or null>, "confidence": "low"|"medium"|"high"}}. '
+        f"Use null for anything you could not find."
+    )
+
+    _claude_calls_made += 1
+    try:
+        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        message = client.messages.create(
+            model=CLAUDE_ENRICHMENT_MODEL,
+            max_tokens=1024,
+            tools=[{"type": "web_search_20260209", "name": "web_search", "max_uses": 3}],
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # network, auth, rate limit, bad model id, etc.
+        logger.warning("Claude enrichment call failed for '%s': %s", owner_name, exc)
+        result.registry_lookup_status = "failed"
+        return result
+
+    # Concatenate all text blocks (web-search responses interleave text with
+    # server_tool_use / web_search_tool_result blocks we don't need here).
+    text_out = "".join(
+        getattr(block, "text", "") for block in message.content
+        if getattr(block, "type", None) == "text"
+    )
+
+    match = _CLAUDE_JSON_RE.search(text_out.strip())
+    if not match:
+        result.registry_lookup_status = "not_found"
+        return result
+    try:
+        parsed = json.loads(match.group(0))
+    except ValueError:
+        result.registry_lookup_status = "not_found"
+        return result
+
+    result.phone = _normalize_phone(parsed.get("phone"))
+    result.email = _normalize_email(parsed.get("email"))
+    linkedin = parsed.get("linkedin_url")
+    result.linkedin_url = linkedin if isinstance(linkedin, str) and "linkedin.com" in linkedin.lower() else None
+
+    result.phone_missing_reason = None if result.phone else "not found via web search"
+    result.email_missing_reason = None if result.email else "not found via web search"
+    result.registry_lookup_status = (
+        "found" if (result.phone or result.email or result.linkedin_url) else "not_found"
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -1275,6 +1408,8 @@ def enrich_owner(owner_name: str, owner_type: str, city: str, state: str) -> Loo
       3.  Manta            — phone fallback (free directory, no key)
       4.  Google Places    — phone fallback (best coverage; requires GOOGLE_PLACES_API_KEY)
       5.  BBB              — last-resort phone fallback (free directory, no key)
+      6.  Claude web search — PAID last resort, opt-in via CLAUDE_ENRICHMENT_ENABLED;
+                             only fires when no phone AND no email were found above
 
     Returns not_applicable for non-LLC/LP/Corporate owners — there's no
     entity to resolve for a person who already owns in their own name.
@@ -1341,6 +1476,18 @@ def enrich_owner(owner_name: str, owner_type: str, city: str, state: str) -> Loo
                 f"{result.contact_source}+bbb" if result.contact_source else "bbb"
             )
 
+    # Stage 6: Claude web search — PAID last-resort (opt-in). Only fires when
+    # every free/cheaper stage above has left us with no reachable contact
+    # channel at all (no phone AND no email), since it's the most expensive.
+    if CLAUDE_ENRICHMENT_ENABLED and ANTHROPIC_API_KEY and not result.phone and not result.email:
+        claude = _lookup_claude_web_search(owner_name, city or "", state)
+        result = _merge_result(result, claude)
+        if claude.phone or claude.email or claude.linkedin_url:
+            result.contact_source = (
+                f"{result.contact_source}+claude_web_search"
+                if result.contact_source else "claude_web_search"
+            )
+
     # Validate through Pydantic before returning — a missing value is
     # preferable to a confidently-wrong one making it back to the extension.
     try:
@@ -1355,6 +1502,7 @@ def enrich_owner(owner_name: str, owner_type: str, city: str, state: str) -> Loo
             linkedin_url=result.linkedin_url,
             registry_lookup_status=result.registry_lookup_status,
             contact_source=result.contact_source,
+            entity_formed_date=result.entity_formed_date,
         )
     except ValidationError as exc:
         logger.warning("Pydantic validation failed for owner '%s': %s", owner_name, exc)
@@ -1372,6 +1520,7 @@ def enrich_owner(owner_name: str, owner_type: str, city: str, state: str) -> Loo
             linkedin_url=result.linkedin_url,
             registry_lookup_status="validation_failed",
             contact_source=result.contact_source or "validation_failed",
+            entity_formed_date=result.entity_formed_date,
         )
 
     return LookupResult(
@@ -1385,4 +1534,5 @@ def enrich_owner(owner_name: str, owner_type: str, city: str, state: str) -> Loo
         linkedin_url=record.linkedin_url,
         registry_lookup_status=record.registry_lookup_status,
         contact_source=record.contact_source,
+        entity_formed_date=record.entity_formed_date,
     )

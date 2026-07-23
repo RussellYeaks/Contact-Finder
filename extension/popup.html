@@ -26,12 +26,43 @@
     <label>Owner name CoStar shows (optional)
       <input type="text" id="known_owner_name" placeholder="Leave blank if CoStar doesn't show one" />
     </label>
-    <button type="submit" id="lookup-btn">Look Up</button>
+
+    <details id="signals-details">
+      <summary>Propensity signals (optional — from CoStar)</summary>
+      <div class="signals-body">
+        <div class="row">
+          <label>Vacancy %
+            <input type="number" id="vacancy_pct" min="0" max="100" step="1" placeholder="e.g. 20" />
+          </label>
+          <label>Days on market
+            <input type="number" id="days_on_market" min="0" step="1" placeholder="e.g. 180" />
+          </label>
+        </div>
+        <div class="row">
+          <label>Asking vs. market %
+            <input type="number" id="asking_vs_market_pct" step="1" placeholder="e.g. -10" />
+          </label>
+          <label>Prior relistings
+            <input type="number" id="prior_relist_count" min="0" step="1" placeholder="e.g. 1" />
+          </label>
+        </div>
+        <label class="checkbox"><input type="checkbox" id="tax_delinquent" /> Tax delinquent</label>
+        <label class="checkbox"><input type="checkbox" id="code_violations" /> Code violations</label>
+        <label>Other distress notes
+          <input type="text" id="distress_notes" placeholder="e.g. deferred maintenance, estate sale" />
+        </label>
+      </div>
+    </details>
+
+    <button type="submit" id="lookup-btn">Look Up & Score</button>
   </form>
 
   <div id="status"></div>
 
   <div id="results" class="hidden">
+    <h2>Propensity to sell</h2>
+    <div id="propensity-block"></div>
+
     <h2>Owner</h2>
     <div id="owner-block"></div>
 
@@ -41,6 +72,8 @@
     <button id="copy-prompt-btn" type="button">Copy ZoomInfo Prompt for Claude</button>
     <p class="hint">Paste this into a Claude chat (claude.ai, Claude Code, or any session with the ZoomInfo tool) — not into ZoomInfo itself. ZoomInfo has no self-serve API, so a human-in-the-loop Claude session is what actually runs the lookup.</p>
   </div>
+
+  <p class="pipeline-link"><a href="#" id="view-pipeline">View acquisition pipeline →</a></p>
 
   <script src="popup.js"></script>
 </body>
