@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.db
+.env
+validation_errors.jsonl
+venv/
+.venv/

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>CoStar Contact Finder</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <h1>Find the missing contact</h1>
+
+  <form id="lookup-form">
+    <label>Address
+      <input type="text" id="address" placeholder="1091 Taylors Bridge Rd" required />
+    </label>
+    <label>City
+      <input type="text" id="city" placeholder="Townsend" required />
+    </label>
+    <div class="row">
+      <label>State
+        <input type="text" id="state" placeholder="DE" maxlength="2" required />
+      </label>
+      <label>ZIP
+        <input type="text" id="zip_code" placeholder="19734" required />
+      </label>
+    </div>
+    <label>Owner name CoStar shows (optional)
+      <input type="text" id="known_owner_name" placeholder="Leave blank if CoStar doesn't show one" />
+    </label>
+    <button type="submit" id="lookup-btn">Look Up</button>
+  </form>
+
+  <div id="status"></div>
+
+  <div id="results" class="hidden">
+    <h2>Owner</h2>
+    <div id="owner-block"></div>
+
+    <h2>Contact</h2>
+    <div id="contact-block"></div>
+
+    <button id="copy-prompt-btn" type="button">Copy ZoomInfo Prompt for Claude</button>
+    <p class="hint">Paste this into a Claude chat (claude.ai, Claude Code, or any session with the ZoomInfo tool) — not into ZoomInfo itself. ZoomInfo has no self-serve API, so a human-in-the-loop Claude session is what actually runs the lookup.</p>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "CoStar Contact Finder",
+  "version": "0.1.0",
+  "description": "Find the owner contact CoStar is missing — type in an address, get back a resolved person and phone/email where available.",
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "permissions": [],
+  "host_permissions": [
+    "http://localhost:8000/*"
+  ]
+}
